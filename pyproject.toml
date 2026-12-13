@@ -22,6 +22,10 @@ dependencies = [
     "pyvis>=0.3.2",
     "pypdf>=4.2.0",
     "huggingface_hub>=0.24.0",
+    "pre-commit>=4.3.0",
+    "fire>=0.7.1",
+    "anthropic>=0.75.0",
+    "mistletoe>=1.5.0",
 ]
 
 [project.optional-dependencies]

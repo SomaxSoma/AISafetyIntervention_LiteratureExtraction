@@ -6,17 +6,19 @@ intervention_graph_creation/data/raw/pdfs_local/*
 output
 __pycache__
 .ruff_cache
-embeddings
 .DS_Store
 Thumbs.db
 .idea
 .vscode
+config.yaml
 
 # hard assets
 local
+logs
 intervention_graph_creation/data/**/*.pdf
 intervention_graph_creation/data/**/*.json
 intervention_graph_creation/data/**/*.jsonl
+graph.json
 
 # Byte-compiled / optimized / DLL files
 __pycache__/
@@ -221,3 +223,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+data/archive
+batch_requests_*.jsonl
+*.rdb

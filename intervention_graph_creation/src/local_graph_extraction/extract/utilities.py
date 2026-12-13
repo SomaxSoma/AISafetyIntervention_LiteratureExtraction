@@ -1,18 +1,16 @@
 import json
 import traceback
+import logging
+import shutil
 import re
 from pathlib import Path
-from typing import Any, Optional, Tuple
+from typing import Any, Optional, Tuple, Dict
 from urllib.parse import urlparse
+from datetime import datetime, timezone
 
 
 FENCE_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S | re.I)
-
-
-def extract_output_text(resp: Any) -> str:
-    """Return assistant's textual output, tolerating various SDK shapes."""
-    value = getattr(resp, "output_text", "")
-    return value if isinstance(value, str) else str(value or "")
+logger = logging.getLogger("intervention.extractor")
 
 
 def filter_dict(d: dict, keys: set) -> list[dict]:
@@ -46,14 +44,6 @@ def split_text_and_json(s: str) -> Tuple[str, Optional[str]]:
     return s.strip(), None
 
 
-def stringify_response(resp: Any) -> str:
-    """Serialize raw SDK response to string for diagnostics."""
-    try:
-        return resp.model_dump_json() if hasattr(resp, "model_dump_json") else str(resp)
-    except Exception:
-        return str(resp)
-    
-
 def url_to_id(url: str) -> str:
     parsed = urlparse(url)
 
@@ -67,24 +57,125 @@ def url_to_id(url: str) -> str:
     return re.sub(r"[^a-z0-9]+", "_", raw).strip("_")
 
 
-def write_failure(out_dir: Path, pdf_name: str, e: Exception) -> None:
-    """Uniformly persist failure diagnostics for a single PDF."""
-    stem = Path(pdf_name).stem
-    out_dir = out_dir / "error" / stem
-    out_dir.mkdir(parents=True, exist_ok=True)
-    raw_path = out_dir / f"{stem}_raw_response.txt"
-    json_path = out_dir / f"{stem}.json"
-    summary_path = out_dir / f"{stem}_summary.txt"
+def _utc_now_iso() -> str:
+    # Matches your existing Z-suffixed UTC format
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
-    diag = (
-        f"Processing failed for {pdf_name}\n"
-        f"{type(e).__name__}: {e}\n\n"
-    )
-    print(diag)
-    diag += f"Traceback:\n{traceback.format_exc()}"
-    safe_write(raw_path, diag)
-    safe_write(summary_path, "")
-    safe_write(json_path, json.dumps(
-        {"error": f"{type(e).__name__}: {str(e)}"},
-        ensure_ascii=False, indent=2
-    ))
+
+def write_failure(
+    output_root: Path,
+    error_root: Path,
+    paper_id: str,
+    *,
+    err: Optional[BaseException] = None,
+    error_type: Optional[str] = None,
+    message: Optional[str] = None,
+    context: Optional[Dict[str, Any]] = None,
+    logger: Optional[logging.Logger] = None,
+) -> Path:
+    """
+    Move all artifacts for a paper from `output_root/<paper_id>` to
+    `error_root/<paper_id>`, delete the original folder, and add `error.txt`.
+
+    Parameters
+    ----------
+    output_root : Path
+        Root of successful artifacts (e.g., SETTINGS.paths.output_dir)
+    error_root : Path
+        Root of error artifacts (e.g., SETTINGS.paths.extraction_error_dir)
+    paper_id : str
+        Paper identifier used as the subfolder name under both roots.
+    err : Exception | None
+        An exception object (if you caught one).
+    error_type : str | None
+        High-level category/stage (e.g., "create_batch_requests", "parsing", "network").
+    message : str | None
+        Optional human-readable message if you don't have an exception or want to add detail.
+    context : dict | None
+        Extra diagnostic fields to dump (request IDs, HTTP status, meta, etc.).
+    logger : logging.Logger | None
+        Optional logger; if provided we log progress/warnings.
+
+    Returns
+    -------
+    Path
+        The path to the error directory for this paper: error_root / paper_id
+    """
+
+    log = logger or logging.getLogger(__name__)
+
+    # Normalize folder names and ensure destination exists
+    clean_id = paper_id.split(".")[0]
+    src_dir = output_root / clean_id
+    dst_dir = error_root / clean_id
+    dst_dir.mkdir(parents=True, exist_ok=True)
+
+    # Helper: move a file or directory into dst_dir, resolving name collisions
+    def _move_into_dst(p: Path) -> None:
+        target = dst_dir / p.name
+        if target.exists():
+            # Avoid collisions by suffixing with a timestamp
+            stamped = dst_dir / f"{p.stem}_{int(datetime.now().timestamp())}{p.suffix}"
+            try:
+                shutil.move(str(p), str(stamped))
+            except Exception as move_err:
+                log.warning("Could not move %s → %s: %s", p, stamped, move_err)
+        else:
+            try:
+                shutil.move(str(p), str(target))
+            except Exception as move_err:
+                log.warning("Could not move %s → %s: %s", p, target, move_err)
+
+    # 1) Move everything currently in output/<paper_id> to error/<paper_id>
+    if src_dir.exists() and src_dir.is_dir():
+        for p in src_dir.iterdir():
+            _move_into_dst(p)
+        # 2) Remove the now-empty source directory
+        try:
+            shutil.rmtree(src_dir, ignore_errors=True)
+        except Exception as rm_err:
+            log.warning("Could not delete source dir %s: %s", src_dir, rm_err)
+    else:
+        log.info("No source dir to move (skipping): %s", src_dir)
+
+    # 3) Write error.txt
+    error_file = dst_dir / "error.txt"
+
+    diag: Dict[str, Any] = {
+        "timestamp": _utc_now_iso(),
+        "paper_id": clean_id,
+        "error_type": error_type or (type(err).__name__ if err else None),
+        "message": message or (str(err) if err else None),
+    }
+
+    # Attach context (request IDs, HTTP status, meta, stage, etc.)
+    if context:
+        try:
+            # Make sure it's JSON-serializable; fall back to str() if not
+            json.dumps(context)
+            diag["context"] = context
+        except Exception:
+            diag["context"] = {"note": "context not JSON-serializable", "repr": repr(context)}
+
+    # Include traceback if an exception is provided
+    tb = traceback.format_exc() if err is not None else None
+    if tb and tb.strip() != "NoneType: None\n":
+        diag["traceback"] = tb
+
+    try:
+        error_file.write_text(json.dumps(diag, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except Exception as write_err:
+        # As a last resort, write a plaintext version
+        log.warning("Could not write JSON error.txt, falling back to plaintext: %s", write_err)
+        text = (
+            f"timestamp: {diag['timestamp']}\n"
+            f"paper_id: {clean_id}\n"
+            f"error_type: {diag.get('error_type')}\n"
+            f"message: {diag.get('message')}\n"
+            f"context: {repr(diag.get('context'))}\n\n"
+            f"traceback:\n{diag.get('traceback') or ''}\n"
+        )
+        error_file.write_text(text, encoding="utf-8")
+
+    log.error("❌ Failure recorded for %s | Details: %s", clean_id, error_file)
+    return dst_dir
